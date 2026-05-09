@@ -1,143 +1,235 @@
-from flask import Flask, request, jsonify
-import json
-import os
-from werkzeug.security import generate_password_hash, check_password_hash
+from flask import Flask, request, jsonify, render_template, g
+from flask_cors import CORS
+import sqlite3
+import jwt
+import logging
+from datetime import datetime, timedelta
+from functools import wraps
+import bcrypt
 
 app = Flask(__name__)
+CORS(app)
+app.config['SECRET_KEY'] = 'day6-super-secret-key-12345'
 
-SITES_FILE = "sites.json"
-USERS_FILE = "users.json"
+# ========== LOGGING SETUP ==========
+logging.basicConfig(
+    filename='app.log',
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
 
-# ========== Helper Functions ==========
-def load_sites():
-    if os.path.exists(SITES_FILE):
-        with open(SITES_FILE, 'r') as f:
-            return json.load(f)
-    return {}
+# ========== DATABASE SETUP ==========
+DATABASE = 'database.db'
 
-def save_sites(sites_data):
-    with open(SITES_FILE, 'w') as f:
-        json.dump(sites_data, f, indent=2)
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect(DATABASE)
+        db.row_factory = sqlite3.Row
+    return db
 
-def load_users():
-    if os.path.exists(USERS_FILE):
-        with open(USERS_FILE, 'r') as f:
-            return json.load(f)
-    return {}
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
 
-def save_users(users_data):
-    with open(USERS_FILE, 'w') as f:
-        json.dump(users_data, f, indent=2)
+def init_db():
+    with app.app_context():
+        db = get_db()
+        db.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL
+            )
+        ''')
+        db.execute('''
+            CREATE TABLE IF NOT EXISTS sites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                site_name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users (id),
+                UNIQUE(user_id, site_name)
+            )
+        ''')
+        db.commit()
+        app.logger.info("Database initialized with users and sites tables")
 
-# ========== Project 1: BTS Sites API ==========
+# ========== JWT DECORATOR ==========
+def token_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = None
+        if 'Authorization' in request.headers:
+            auth_header = request.headers['Authorization']
+            try:
+                token = auth_header.split(" ")[1]
+            except IndexError:
+                return jsonify({"error": "Bearer token malformed"}), 401
+        if not token:
+            return jsonify({"error": "Token is missing"}), 401
+        try:
+            data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=["HS256"])
+            current_user = data['user']
+        except jwt.ExpiredSignatureError:
+            return jsonify({"error": "Token has expired"}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({"error": "Token is invalid"}), 401
+        return f(current_user, *args, **kwargs)
+    return decorated
+
+# ========== ERROR HANDLERS ==========
+@app.errorhandler(404)
+def not_found(error):
+    app.logger.warning(f"404 Error: {request.url}")
+    return jsonify({
+        "error": "Not Found",
+        "message": "The requested URL was not found on the server"
+    }), 404
+
+@app.errorhandler(500)
+def internal_error(error):
+    app.logger.error(f"500 Error: {str(error)}")
+    return jsonify({
+        "error": "Internal Server Error",
+        "message": "Something went wrong on our end"
+    }), 500
+
+# ========== FRONTEND ROUTES ==========
 @app.route('/')
 def home():
-    return jsonify({
-        "message": "BTS + User Auth API",
-        "version": "2.0",
-        "projects": ["Site Health Monitor", "User Login System"]
-    })
+    return render_template('index.html')
 
-@app.route('/sites', methods=['GET'])
-def get_all_sites():
-    sites = load_sites()
-    return jsonify({"total": len(sites), "sites": sites}), 200
+@app.route('/dashboard')
+def dashboard():
+    return render_template('dashboard.html')
 
-@app.route('/site/<string:city>', methods=['GET'])
-def get_site(city):
-    sites = load_sites()
-    if city in sites:
-        return jsonify({"city": city, "status": sites[city]}), 200
-    return jsonify({"error": f"City '{city}' not found"}), 404
-
-@app.route('/site', methods=['POST'])
-def add_site():
-    data = request.get_json()
-    if not data or 'city' not in data or 'status' not in data:
-        return jsonify({"error": "city and status required"}), 400
-
-    sites = load_sites()
-    city = data['city']
-
-    if city in sites:
-        return jsonify({"error": f"City '{city}' already exists"}), 409
-
-    sites[city] = data['status']
-    save_sites(sites)
-    return jsonify({"message": f"Site {city} added", "status": data['status']}), 201
-
-@app.route('/site/<string:city>', methods=['PUT'])
-def update_site(city):
-    data = request.get_json()
-    sites = load_sites()
-
-    if city not in sites:
-        return jsonify({"error": f"City '{city}' not found"}), 404
-
-    if not data or 'status' not in data:
-        return jsonify({"error": "status field required"}), 400
-
-    sites[city] = data['status']
-    save_sites(sites)
-    return jsonify({"message": f"Site {city} updated", "status": data['status']}), 200
-
-@app.route('/site/<string:city>', methods=['DELETE'])
-def delete_site(city):
-    sites = load_sites()
-    if city not in sites:
-        return jsonify({"error": f"City '{city}' not found"}), 404
-
-    deleted_status = sites.pop(city)
-    save_sites(sites)
-    return jsonify({"message": f"Site {city} deleted", "deleted_data": {city: deleted_status}}), 200
-
-# ========== Project 2: User Auth API ==========
+# ========== API ROUTES ==========
 @app.route('/register', methods=['POST'])
 def register():
     data = request.get_json()
+    username = data.get('username')
+    password = data.get('password')
 
-    if not data or 'username' not in data or 'password' not in data:
-        return jsonify({"error": "username and password required"}), 400
+    if not username or not password:
+        return jsonify({'error': 'Username and password required'}), 400
 
-    username = data['username']
-    password = data['password']
+    conn = get_db()
+    cursor = conn.cursor()
 
-    users = load_users()
-
-    if username in users:
-        return jsonify({"error": f"User '{username}' already exists"}), 409
-
-    # Password hash karo - kabhi plain password save nahi karte
-    hashed_password = generate_password_hash(password)
-
-    users[username] = {
-        "password": hashed_password
-    }
-    save_users(users)
-
-    return jsonify({"message": f"User {username} registered successfully"}), 201
+    try:
+        hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
+        cursor.execute('INSERT INTO users (username, password) VALUES (?,?)',
+                      (username, hashed))
+        conn.commit()
+        app.logger.info(f'New user registered: {username}')
+        return jsonify({'message': 'User registered successfully'}), 201
+    except sqlite3.IntegrityError:
+        app.logger.warning(f'Registration failed - username exists: {username}')
+        return jsonify({'error': 'Username already exists'}), 400
 
 @app.route('/login', methods=['POST'])
 def login():
     data = request.get_json()
+    username = data.get('username')
+    password = data.get('password')
 
-    if not data or 'username' not in data or 'password' not in data:
-        return jsonify({"error": "username and password required"}), 400
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM users WHERE username =?', (username,))
+    user = cursor.fetchone()
 
-    username = data['username']
-    password = data['password']
+    if user and bcrypt.checkpw(password.encode('utf-8'), user['password']):
+        token = jwt.encode({
+            'user': user['username'],
+            'exp': datetime.utcnow() + timedelta(hours=24)
+        }, app.config['SECRET_KEY'], algorithm='HS256')
 
-    users = load_users()
+        app.logger.info(f'User logged in: {username}')
+        return jsonify({'token': token, 'message': 'Login successful'})
 
-    if username not in users:
-        return jsonify({"error": "Invalid username or password"}), 401
+    app.logger.warning(f'Failed login attempt: {username}')
+    return jsonify({'error': 'Invalid credentials'}), 401
 
-    # Hashed password check karo
-    if check_password_hash(users[username]['password'], password):
-        return jsonify({"message": "Login successful", "user": username}), 200
-    else:
-        return jsonify({"error": "Invalid username or password"}), 401
+@app.route('/sites', methods=['GET'])
+@token_required
+def get_sites(current_user):
+    db = get_db()
+    user = db.execute("SELECT id FROM users WHERE username =?", (current_user,)).fetchone()
+
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+
+    sites = db.execute(
+        "SELECT id, site_name as name, url FROM sites WHERE user_id =? ORDER BY id DESC",
+        (user['id'],)
+    ).fetchall()
+
+    # Frontend ko array chahiye
+    sites_list = [{'id': row['id'], 'name': row['name'], 'url': row['url']} for row in sites]
+
+    app.logger.info(f"User {current_user} fetched {len(sites_list)} sites")
+    return jsonify({'sites': sites_list})
+
+@app.route('/sites', methods=['POST'])
+@token_required
+def add_site(current_user):
+    data = request.get_json()
+
+    if not data or 'name' not in data or 'url' not in data:
+        return jsonify({"error": "name and url required"}), 400
+
+    db = get_db()
+    user = db.execute("SELECT id FROM users WHERE username =?", (current_user,)).fetchone()
+
+    try:
+        db.execute("INSERT INTO sites (user_id, site_name, url) VALUES (?,?,?)",
+                   (user['id'], data['name'], data['url']))
+        db.commit()
+        app.logger.info(f"User {current_user} added site: {data['name']}")
+        return jsonify({"message": "Site added successfully"}), 201
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "Site already exists"}), 409
+
+@app.route('/sites/<int:site_id>', methods=['DELETE'])
+@token_required
+def delete_site(current_user, site_id):
+    db = get_db()
+    user = db.execute("SELECT id FROM users WHERE username =?", (current_user,)).fetchone()
+
+    cursor = db.execute("DELETE FROM sites WHERE user_id =? AND id =?", (user['id'], site_id))
+    db.commit()
+
+    if cursor.rowcount == 0:
+        return jsonify({"error": "Site not found"}), 404
+
+    app.logger.info(f"User {current_user} deleted site id: {site_id}")
+    return jsonify({"message": "Site deleted successfully"}), 200
+
+@app.route('/sites/<int:site_id>', methods=['PUT'])
+@token_required
+def update_site(current_user, site_id):
+    data = request.get_json()
+    if not data or 'name' not in data or 'url' not in data:
+        return jsonify({"error": "name and url required"}), 400
+
+    db = get_db()
+    user = db.execute("SELECT id FROM users WHERE username =?", (current_user,)).fetchone()
+
+    cursor = db.execute(
+        "UPDATE sites SET site_name =?, url =? WHERE user_id =? AND id =?",
+        (data['name'], data['url'], user['id'], site_id)
+    )
+    db.commit()
+
+    if cursor.rowcount == 0:
+        return jsonify({"error": "Site not found"}), 404
+
+    app.logger.info(f"User {current_user} updated site id {site_id}")
+    return jsonify({"message": "Site updated successfully"}), 200
 
 if __name__ == '__main__':
+    init_db()
     app.run(debug=True, port=5000)
-    
